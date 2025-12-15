@@ -1,9 +1,9 @@
 # figma-mcp-integration-plugin/scripts/figma_client.py
-import asyncio
 import json
 import uuid
 import logging
 import sys
+import time
 from datetime import datetime
 from typing import Dict, Any, Optional
 import websocket
@@ -116,6 +116,24 @@ class FigmaClient:
         except Exception as e:
             logger.error(f"Error sending command '{command}': {e}")
             raise
+
+    def send_command_with_retry(self, command: str, params: Dict[str, Any] = None,
+                               max_retries: int = 3, timeout: Optional[int] = None) -> Dict[str, Any]:
+        """재시도 로직이 있는 명령 전송"""
+        for attempt in range(max_retries):
+            try:
+                return self.send_command(command, params, timeout)
+            except TimeoutError as e:
+                if attempt < max_retries - 1:
+                    wait_time = 2 ** attempt  # 지수 백오프: 1s, 2s, 4s
+                    logger.warning(f"Timeout on attempt {attempt + 1}/{max_retries}, retrying in {wait_time}s")
+                    time.sleep(wait_time)
+                else:
+                    logger.error(f"Command '{command}' failed after {max_retries} attempts")
+                    raise
+            except Exception as e:
+                logger.error(f"Error on attempt {attempt + 1}: {e}")
+                raise
 
     def disconnect(self):
         """WebSocket 연결 해제"""
