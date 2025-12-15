@@ -8,6 +8,15 @@ from datetime import datetime
 from typing import Dict, Any, Optional
 import websocket
 
+# 커스텀 예외 import
+from errors import (
+    FigmaClientError,
+    ConnectionError as FigmaConnectionError,
+    ChannelJoinError,
+    CommandExecutionError,
+    CommandTimeoutError
+)
+
 # 로깅 설정
 logging.basicConfig(
     level=logging.INFO,
@@ -43,12 +52,12 @@ class FigmaClient:
         except Exception as e:
             logger.error(f"Connection failed: {e}")
             self.connected = False
-            return False
+            raise FigmaConnectionError(f"Failed to connect to {self.server_url}: {e}")
 
     def join_channel(self) -> bool:
         """지정된 채널에 참여"""
         if not self.connected:
-            raise RuntimeError("Not connected to WebSocket server")
+            raise FigmaConnectionError("Not connected to WebSocket server")
 
         try:
             message = {
@@ -65,15 +74,17 @@ class FigmaClient:
             if response_data.get("type") == "system":
                 logger.info(f"Joined channel: {self.channel}")
                 return True
-            return False
+            raise ChannelJoinError(f"Failed to join channel: {self.channel}")
+        except ChannelJoinError:
+            raise
         except Exception as e:
             logger.error(f"Failed to join channel: {e}")
-            return False
+            raise ChannelJoinError(f"Failed to join channel {self.channel}: {e}")
 
     def send_command(self, command: str, params: Dict[str, Any] = None, timeout: Optional[int] = None) -> Dict[str, Any]:
         """명령을 Figma 플러그인에 전송하고 응답 대기"""
         if not self.connected:
-            raise RuntimeError("Not connected to WebSocket server")
+            raise FigmaConnectionError("Not connected to WebSocket server")
 
         request_id = str(uuid.uuid4())
         timeout = timeout or self.timeout
@@ -106,16 +117,19 @@ class FigmaClient:
                             logger.info(f"Command completed: {command}")
                             return response_data.get("result")
                         elif "error" in response_data:
-                            logger.error(f"Command error: {response_data.get('error')}")
-                            raise RuntimeError(response_data.get("error"))
+                            error_msg = response_data.get("error")
+                            logger.error(f"Command error: {error_msg}")
+                            raise CommandExecutionError(f"Command '{command}' failed: {error_msg}")
                 except json.JSONDecodeError:
                     continue
 
-            raise TimeoutError(f"Command '{command}' timed out after {timeout}s")
+            raise CommandTimeoutError(f"Command '{command}' timed out after {timeout}s")
 
+        except (CommandExecutionError, CommandTimeoutError):
+            raise
         except Exception as e:
             logger.error(f"Error sending command '{command}': {e}")
-            raise
+            raise CommandExecutionError(f"Error executing command '{command}': {e}")
 
     def send_command_with_retry(self, command: str, params: Dict[str, Any] = None,
                                max_retries: int = 3, timeout: Optional[int] = None) -> Dict[str, Any]:
@@ -123,7 +137,7 @@ class FigmaClient:
         for attempt in range(max_retries):
             try:
                 return self.send_command(command, params, timeout)
-            except TimeoutError as e:
+            except CommandTimeoutError as e:
                 if attempt < max_retries - 1:
                     wait_time = 2 ** attempt  # 지수 백오프: 1s, 2s, 4s
                     logger.warning(f"Timeout on attempt {attempt + 1}/{max_retries}, retrying in {wait_time}s")
@@ -152,10 +166,8 @@ def get_client(server_url: str = "localhost:3055", channel: str = "default") -> 
     global _client_instance
     if _client_instance is None:
         _client_instance = FigmaClient(server_url, channel)
-        if not _client_instance.connect():
-            raise RuntimeError("Failed to connect to WebSocket server")
-        if not _client_instance.join_channel():
-            raise RuntimeError("Failed to join channel")
+        _client_instance.connect()
+        _client_instance.join_channel()
     return _client_instance
 
 

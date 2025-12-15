@@ -9,6 +9,13 @@ import os
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from figma_client import FigmaClient
+from errors import (
+    FigmaClientError,
+    ConnectionError as FigmaConnectionError,
+    ChannelJoinError,
+    CommandExecutionError,
+    CommandTimeoutError
+)
 
 
 class TestFigmaClientInit:
@@ -45,9 +52,10 @@ class TestFigmaClientConnection:
         mock_ws_class.side_effect = Exception("Connection refused")
 
         client = FigmaClient()
-        result = client.connect()
 
-        assert result == False
+        with pytest.raises(FigmaConnectionError, match="Failed to connect"):
+            client.connect()
+
         assert client.connected == False
 
 
@@ -120,7 +128,7 @@ class TestFigmaClientSendCommand:
         """연결되지 않은 상태에서 명령 전송"""
         client = FigmaClient()
 
-        with pytest.raises(RuntimeError, match="Not connected"):
+        with pytest.raises(FigmaConnectionError, match="Not connected"):
             client.send_command("get_document_info", {})
 
 
@@ -153,7 +161,7 @@ class TestFigmaClientTimeout:
         client.connect()
         client.join_channel()
 
-        with pytest.raises(TimeoutError, match="timed out"):
+        with pytest.raises(CommandTimeoutError, match="timed out"):
             client.send_command("get_document_info", {})
 
 
@@ -245,10 +253,69 @@ class TestFigmaClientRetry:
         client.connect()
         client.join_channel()
 
-        with pytest.raises(TimeoutError):
+        with pytest.raises(CommandTimeoutError):
             client.send_command_with_retry("get_document_info", {}, max_retries=3, timeout=1)
 
         # sleep 호출 횟수 확인 (재시도 2회: 1초, 2초)
         assert mock_sleep.call_count == 2
         mock_sleep.assert_any_call(1)
         mock_sleep.assert_any_call(2)
+
+
+class TestFigmaClientErrors:
+    """커스텀 예외 처리 테스트"""
+
+    @patch('figma_client.websocket.WebSocket')
+    def test_connection_error(self, mock_ws_class):
+        """연결 에러 처리"""
+        mock_ws_class.side_effect = Exception("Connection refused")
+
+        client = FigmaClient()
+        with pytest.raises(FigmaConnectionError, match="Failed to connect"):
+            client.connect()
+
+    @patch('figma_client.websocket.WebSocket')
+    def test_channel_join_error(self, mock_ws_class):
+        """채널 참여 에러 처리"""
+        mock_ws = MagicMock()
+        mock_ws_class.return_value = mock_ws
+
+        # 잘못된 응답 메시지
+        response_message = json.dumps({
+            "type": "error",
+            "message": "Invalid channel"
+        })
+        mock_ws.recv.return_value = response_message
+
+        client = FigmaClient()
+        client.connect()
+
+        with pytest.raises(ChannelJoinError, match="Failed to join channel"):
+            client.join_channel()
+
+    @patch('figma_client.websocket.WebSocket')
+    def test_command_execution_error(self, mock_ws_class):
+        """명령 실행 에러 처리"""
+        mock_ws = MagicMock()
+        mock_ws_class.return_value = mock_ws
+
+        # join 응답
+        join_response = json.dumps({"type": "system"})
+
+        # 에러 응답
+        error_response = json.dumps({
+            "type": "broadcast",
+            "id": "test-id",
+            "error": "Unknown command"
+        })
+
+        mock_ws.recv.side_effect = [join_response, error_response]
+
+        with patch('figma_client.uuid.uuid4', return_value=Mock(hex='test-id')):
+            with patch('figma_client.str', side_effect=lambda x: 'test-id' if hasattr(x, 'hex') else str(x)):
+                client = FigmaClient()
+                client.connect()
+                client.join_channel()
+
+                with pytest.raises(CommandExecutionError, match="Unknown command"):
+                    client.send_command("invalid_command", {})
